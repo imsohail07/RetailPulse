@@ -1,0 +1,245 @@
+version: "3.9"
+
+# RetailPulse DE Platform — Full Stack Docker Compose
+# Services: Kafka + Zookeeper, Spark, Airflow, Streamlit, FastAPI
+
+networks:
+  retailpulse:
+    driver: bridge
+
+volumes:
+  kafka_data:
+  zookeeper_data:
+  delta_data:
+  airflow_logs:
+  airflow_dags:
+  postgres_data:
+
+# ─────────────────────────────────────────────────────────────────────────────
+services:
+
+  # ── Zookeeper (Kafka dependency) ─────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: retailpulse-zookeeper
+    networks: [retailpulse]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME:   2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Kafka Broker ────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: retailpulse-kafka
+    networks: [retailpulse]
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      KAFKA_BROKER_ID:                          1
+      KAFKA_ZOOKEEPER_CONNECT:                  "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:     "PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_ADVERTISED_LISTENERS:               "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR:   1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS:   0
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR:      1
+      KAFKA_LOG_RETENTION_HOURS:                168
+      KAFKA_LOG_SEGMENT_BYTES:                  1073741824
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE:          "false"
+      KAFKA_NUM_PARTITIONS:                     6
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ── Kafka UI (Redpanda Console) ────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: retailpulse-kafka-ui
+    networks: [retailpulse]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME:            retailpulse-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    restart: on-failure
+
+  # ── Topic Setup ─────────────────────────────────────────────────────────
+  kafka-setup:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: retailpulse-kafka-setup
+    networks: [retailpulse]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: >
+      bash -c "
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic transactions_topic --partitions 6 --replication-factor 1
+          --config retention.ms=604800000 --config compression.type=gzip &&
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic inventory_topic --partitions 4 --replication-factor 1
+          --config retention.ms=259200000 &&
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic customer_events --partitions 4 --replication-factor 1
+          --config retention.ms=1209600000 &&
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic dlq_topic --partitions 2 --replication-factor 1
+          --config retention.ms=2592000000 &&
+        echo 'All topics created successfully'
+      "
+    restart: "no"
+
+  # ── POS Event Generator ────────────────────────────────────────────────
+  pos-generator:
+    build:
+      context: .
+      dockerfile: deployment/docker/Dockerfile.generator
+    container_name: retailpulse-generator
+    networks: [retailpulse]
+    depends_on:
+      kafka-setup:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    command: python streaming/pos_generator_runner.py --interval 0.3
+    restart: unless-stopped
+
+  # ── Kafka Producer ────────────────────────────────────────────────────
+  kafka-producer:
+    build:
+      context: .
+      dockerfile: deployment/docker/Dockerfile.producer
+    container_name: retailpulse-producer
+    networks: [retailpulse]
+    depends_on:
+      kafka-setup:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    command: python kafka/producers/retail_producer.py --interval 0.3
+    restart: unless-stopped
+
+  # ── Postgres (Airflow metadata) ────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: retailpulse-postgres
+    networks: [retailpulse]
+    environment:
+      POSTGRES_USER:     airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB:       airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+
+  # ── Airflow Webserver ──────────────────────────────────────────────────
+  airflow-webserver:
+    image: apache/airflow:2.9.1-python3.11
+    container_name: retailpulse-airflow-web
+    networks: [retailpulse]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8082:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTOR:               LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN:   "postgresql+psycopg2://airflow:airflow@postgres/airflow"
+      AIRFLOW__CORE__FERNET_KEY:             "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+      AIRFLOW__CORE__LOAD_EXAMPLES:          "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG:     "true"
+      DELTA_BASE_PATH:   /opt/retailpulse/delta
+      SPARK_HOME:        /opt/spark
+      JOBS_DIR:          /opt/retailpulse/spark/jobs
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+      - delta_data:/opt/retailpulse/delta
+      - .:/opt/retailpulse
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Airflow Scheduler ─────────────────────────────────────────────────
+  airflow-scheduler:
+    image: apache/airflow:2.9.1-python3.11
+    container_name: retailpulse-airflow-scheduler
+    networks: [retailpulse]
+    depends_on:
+      airflow-webserver:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR:             LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://airflow:airflow@postgres/airflow"
+      AIRFLOW__CORE__FERNET_KEY:           "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+      DELTA_BASE_PATH: /opt/retailpulse/delta
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+      - delta_data:/opt/retailpulse/delta
+      - .:/opt/retailpulse
+    command: scheduler
+    restart: unless-stopped
+
+  # ── FastAPI Analytics Server ──────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: deployment/docker/Dockerfile.api
+    container_name: retailpulse-api
+    networks: [retailpulse]
+    ports:
+      - "8000:8000"
+    environment:
+      DELTA_BASE_PATH: /opt/delta
+      API_PORT:        8000
+    volumes:
+      - delta_data:/opt/delta
+    command: python api/main.py
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 20s
+      retries: 3
+
+  # ── Streamlit Dashboard ────────────────────────────────────────────────
+  streamlit:
+    build:
+      context: .
+      dockerfile: deployment/docker/Dockerfile.streamlit
+    container_name: retailpulse-dashboard
+    networks: [retailpulse]
+    ports:
+      - "8501:8501"
+    environment:
+      DELTA_BASE_PATH: /opt/delta
+      API_BASE:        http://api:8000
+      METRICS_PATH:    /opt/metrics
+    volumes:
+      - delta_data:/opt/delta
+    command: streamlit run streamlit/app.py --server.port=8501 --server.address=0.0.0.0
+    restart: unless-stopped
